@@ -1,0 +1,277 @@
+// Ealho Therapy — Prisma schema
+// Database: Supabase (Postgres). All schema changes via Prisma only.
+// Use @db.Uuid for all ID fields. Use @default(now()) for createdAt and updatedAt.
+// RLS enforced in Supabase — every table must have RLS enabled. See RLS comments per model.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+  // Add directUrl = env("DIRECT_URL") when using Supabase pooler (e.g. for migrations)
+}
+
+// =============================================================================
+// SHARED
+// =============================================================================
+// RLS: Users read and write own profile only.
+// SQL: ALTER TABLE shared_profiles ENABLE ROW LEVEL SECURITY;
+//   CREATE POLICY "Users read own profile" ON shared_profiles FOR SELECT USING (auth.uid() = id);
+//   CREATE POLICY "Users update own profile" ON shared_profiles FOR UPDATE USING (auth.uid() = id);
+//   CREATE POLICY "Users insert own profile" ON shared_profiles FOR INSERT WITH CHECK (auth.uid() = id);
+model SharedProfile {
+  id        String   @id @db.Uuid
+  role      String   // patient, therapist, admin
+  fullName  String   @map("full_name")
+  phone     String?
+  status    String   // active, inactive, suspended
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  therapists TherapyTherapist[]
+  patients   TherapyPatient[]
+
+  @@map("shared_profiles")
+}
+
+// =============================================================================
+// THERAPY
+// =============================================================================
+// RLS: Public can read approved therapists; therapist writes own row.
+// SQL: ALTER TABLE therapy_therapists ENABLE ROW LEVEL SECURITY;
+//   CREATE POLICY "Public read approved therapists" ON therapy_therapists FOR SELECT USING (status = 'approved');
+//   CREATE POLICY "Therapist read own" ON therapy_therapists FOR SELECT USING ((SELECT id FROM shared_profiles WHERE id = auth.uid()) = profile_id);
+//   CREATE POLICY "Therapist insert own" ON therapy_therapists FOR INSERT WITH CHECK ((SELECT id FROM shared_profiles WHERE id = auth.uid()) = profile_id);
+//   CREATE POLICY "Therapist update own" ON therapy_therapists FOR UPDATE USING ((SELECT id FROM shared_profiles WHERE id = auth.uid()) = profile_id);
+model TherapyTherapist {
+  id               String   @id @default(uuid()) @db.Uuid
+  profileId        String   @map("profile_id") @db.Uuid
+  bio              String?
+  specializations  String[]
+  qualifications   String[]
+  profilePhoto     String?  @map("profile_photo")
+  status           String   // pending, approved, rejected, suspended
+  sessionRate      Decimal  @map("session_rate") @db.Decimal(10, 2)
+  sessionDuration  Int      @map("session_duration") // 50, 60, or 90 minutes
+  createdAt        DateTime @default(now()) @map("created_at")
+  updatedAt        DateTime @updatedAt @map("updated_at")
+
+  profile                    SharedProfile              @relation(fields: [profileId], references: [id], onDelete: Cascade)
+  availabilitySchedules       TherapyAvailabilitySchedule[]
+  availabilityOverrides       TherapyAvailabilityOverride[]
+  bookings                   TherapyBooking[]
+  sessions                    TherapySession[]
+  sessionNotes                TherapySessionNote[]
+
+  @@map("therapy_therapists")
+}
+
+// RLS: Patients read and write own row only (by profile_id). Guests (profile_id NULL) are accessed via booking only.
+// SQL: ALTER TABLE therapy_patients ENABLE ROW LEVEL SECURITY;
+//   CREATE POLICY "Patient read own" ON therapy_patients FOR SELECT USING (profile_id = auth.uid());
+//   CREATE POLICY "Patient insert own" ON therapy_patients FOR INSERT WITH CHECK (profile_id = auth.uid());
+//   CREATE POLICY "Patient update own" ON therapy_patients FOR UPDATE USING (profile_id = auth.uid());
+model TherapyPatient {
+  id          String    @id @default(uuid()) @db.Uuid
+  profileId   String?   @map("profile_id") @db.Uuid
+  fullName    String    @map("full_name")
+  email       String
+  phone       String
+  dateOfBirth DateTime? @map("date_of_birth") @db.Date
+  gender      String?
+  occupation  String?
+  createdAt   DateTime  @default(now()) @map("created_at")
+  updatedAt   DateTime  @updatedAt @map("updated_at")
+
+  profile    SharedProfile? @relation(fields: [profileId], references: [id], onDelete: SetNull)
+  bookings   TherapyBooking[]
+  sessions   TherapySession[]
+  credits    TherapyCredit[]
+  creditTxns  TherapyCreditTransaction[]
+
+  @@map("therapy_patients")
+}
+
+// RLS: Therapist writes own schedule; public can read (for booking page).
+// SQL: ALTER TABLE therapy_availability_schedule ENABLE ROW LEVEL SECURITY;
+//   CREATE POLICY "Public read schedules" ON therapy_availability_schedule FOR SELECT USING (true);
+//   CREATE POLICY "Therapist manage own schedule" ON therapy_availability_schedule FOR ALL USING (therapist_id IN (SELECT id FROM therapy_therapists WHERE profile_id = auth.uid()));
+model TherapyAvailabilitySchedule {
+  id                    String   @id @default(uuid()) @db.Uuid
+  therapistId           String   @map("therapist_id") @db.Uuid
+  dayOfWeek             Int      @map("day_of_week") // 0 Monday to 6 Sunday
+  startTime             String   @map("start_time") // e.g. "09:00"
+  endTime               String   @map("end_time") // e.g. "17:00"
+  sessionDurationMinutes Int    @map("session_duration_minutes")
+  bufferMinutes         Int      @default(0) @map("buffer_minutes")
+  bookingWindowWeeks    Int      @default(4) @map("booking_window_weeks")
+  minimumNoticeHours    Int      @default(2) @map("minimum_notice_hours")
+  isActive              Boolean  @default(true) @map("is_active")
+  createdAt             DateTime @default(now()) @map("created_at")
+  updatedAt             DateTime @updatedAt @map("updated_at")
+
+  therapist TherapyTherapist @relation(fields: [therapistId], references: [id], onDelete: Cascade)
+
+  @@map("therapy_availability_schedule")
+}
+
+// RLS: Therapist writes own overrides; public can read for booking.
+// SQL: ALTER TABLE therapy_availability_overrides ENABLE ROW LEVEL SECURITY;
+//   CREATE POLICY "Public read overrides" ON therapy_availability_overrides FOR SELECT USING (true);
+//   CREATE POLICY "Therapist manage own overrides" ON therapy_availability_overrides FOR ALL USING (therapist_id IN (SELECT id FROM therapy_therapists WHERE profile_id = auth.uid()));
+model TherapyAvailabilityOverride {
+  id          String   @id @default(uuid()) @db.Uuid
+  therapistId String   @map("therapist_id") @db.Uuid
+  date        DateTime @db.Date // specific calendar date
+  isBlocked   Boolean  @map("is_blocked") // true = full day blocked
+  startTime   String?  @map("start_time")
+  endTime     String?  @map("end_time")
+  reason      String?
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  therapist TherapyTherapist @relation(fields: [therapistId], references: [id], onDelete: Cascade)
+
+  @@map("therapy_availability_overrides")
+}
+
+// RLS: Therapist reads own bookings; patient/guest reads by booking ID only (e.g. signed token or own user).
+// SQL: ALTER TABLE therapy_bookings ENABLE ROW LEVEL SECURITY;
+//   CREATE POLICY "Therapist read own bookings" ON therapy_bookings FOR SELECT USING (therapist_id IN (SELECT id FROM therapy_therapists WHERE profile_id = auth.uid()));
+//   CREATE POLICY "Patient read own bookings" ON therapy_bookings FOR SELECT USING (patient_id IN (SELECT id FROM therapy_patients WHERE profile_id = auth.uid()));
+//   -- Guest: allow SELECT by id only via signed token (enforce in app or RLS with custom claim); INSERT for guest booking from public.
+//   CREATE POLICY "Therapist update own bookings" ON therapy_bookings FOR UPDATE USING (therapist_id IN (SELECT id FROM therapy_therapists WHERE profile_id = auth.uid()));
+model TherapyBooking {
+  id                String    @id @default(uuid()) @db.Uuid
+  therapistId       String    @map("therapist_id") @db.Uuid
+  patientId         String?   @map("patient_id") @db.Uuid
+  guestName         String?   @map("guest_name")
+  guestEmail        String?   @map("guest_email")
+  guestPhone        String?   @map("guest_phone")
+  date              DateTime  @db.Date
+  startTime         String    @map("start_time")
+  endTime          String    @map("end_time")
+  agoraRoomId       String?   @map("agora_room_id")
+  agoraRoomToken    String?   @map("agora_room_token")
+  status            String    // pending, confirmed, completed, cancelled
+  consentConfirmed  Boolean   @default(false) @map("consent_confirmed")
+  consentTimestamp  DateTime? @map("consent_timestamp")
+  paystackReference String?   @map("paystack_reference")
+  paymentStatus     String    @map("payment_status") // pending, paid, refunded
+  sessionType       String    @map("session_type") // intake, followup
+  createdAt         DateTime  @default(now()) @map("created_at")
+  updatedAt         DateTime  @updatedAt @map("updated_at")
+
+  therapist TherapyTherapist @relation(fields: [therapistId], references: [id], onDelete: Cascade)
+  patient   TherapyPatient?  @relation(fields: [patientId], references: [id], onDelete: SetNull)
+  session   TherapySession?
+
+  @@map("therapy_bookings")
+}
+
+// RLS: Therapist reads own sessions; patient reads own.
+// SQL: ALTER TABLE therapy_sessions ENABLE ROW LEVEL SECURITY;
+//   CREATE POLICY "Therapist read own sessions" ON therapy_sessions FOR SELECT USING (therapist_id IN (SELECT id FROM therapy_therapists WHERE profile_id = auth.uid()));
+//   CREATE POLICY "Therapist write own sessions" ON therapy_sessions FOR ALL USING (therapist_id IN (SELECT id FROM therapy_therapists WHERE profile_id = auth.uid()));
+//   CREATE POLICY "Patient read own sessions" ON therapy_sessions FOR SELECT USING (patient_id IN (SELECT id FROM therapy_patients WHERE profile_id = auth.uid()));
+model TherapySession {
+  id               String    @id @default(uuid()) @db.Uuid
+  bookingId        String    @unique @map("booking_id") @db.Uuid
+  therapistId      String    @map("therapist_id") @db.Uuid
+  patientId        String?   @map("patient_id") @db.Uuid
+  sessionNumber    Int       @map("session_number")
+  startedAt        DateTime? @map("started_at")
+  endedAt          DateTime? @map("ended_at")
+  durationMinutes  Int?      @map("duration_minutes")
+  format           String    // in-person, telehealth
+  status           String    // scheduled, in-progress, completed, no-show
+  agoraTranscript  String?   @map("agora_transcript") // deleted after note generation
+  notesGenerated   Boolean   @default(false) @map("notes_generated")
+  notesGeneratedAt DateTime? @map("notes_generated_at")
+  generatedBy      String?   @map("generated_by") // claude or deepseek, internal only
+  createdAt        DateTime  @default(now()) @map("created_at")
+  updatedAt        DateTime  @updatedAt @map("updated_at")
+
+  booking     TherapyBooking       @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  therapist   TherapyTherapist     @relation(fields: [therapistId], references: [id], onDelete: Cascade)
+  patient     TherapyPatient?      @relation(fields: [patientId], references: [id], onDelete: SetNull)
+  sessionNote TherapySessionNote?
+  feedback    TherapySessionFeedback?
+
+  @@map("therapy_sessions")
+}
+
+// RLS: Therapist ONLY — read and write own notes. Patients have ZERO access to this table under any circumstance.
+// SQL: ALTER TABLE therapy_session_notes ENABLE ROW LEVEL SECURITY;
+//   CREATE POLICY "Therapist read own notes" ON therapy_session_notes FOR SELECT USING (therapist_id IN (SELECT id FROM therapy_therapists WHERE profile_id = auth.uid()));
+//   CREATE POLICY "Therapist insert own notes" ON therapy_session_notes FOR INSERT WITH CHECK (therapist_id IN (SELECT id FROM therapy_therapists WHERE profile_id = auth.uid()));
+//   CREATE POLICY "Therapist update own notes" ON therapy_session_notes FOR UPDATE USING (therapist_id IN (SELECT id FROM therapy_therapists WHERE profile_id = auth.uid()));
+//   -- No policy for patient role: patients have zero access. Admin: add separate policy if needed.
+model TherapySessionNote {
+  id          String    @id @default(uuid()) @db.Uuid
+  sessionId   String    @unique @map("session_id") @db.Uuid
+  therapistId String    @map("therapist_id") @db.Uuid
+  noteType    String    @map("note_type") // soap, intake
+  noteContent String    @map("note_content") // encrypted JSON SOAP note
+  isEdited    Boolean   @default(false) @map("is_edited")
+  editedAt    DateTime? @map("edited_at")
+  pdfUrl      String?   @map("pdf_url") // Supabase Storage signed URL
+  createdAt   DateTime  @default(now()) @map("created_at")
+  updatedAt   DateTime  @updatedAt @map("updated_at")
+
+  session   TherapySession   @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  therapist TherapyTherapist  @relation(fields: [therapistId], references: [id], onDelete: Cascade)
+
+  @@map("therapy_session_notes")
+}
+
+// RLS: Public insert for guest feedback; therapist/patient read own session feedback via session.
+// SQL: ALTER TABLE therapy_session_feedback ENABLE ROW LEVEL SECURITY;
+//   CREATE POLICY "Allow insert for session feedback" ON therapy_session_feedback FOR INSERT WITH CHECK (true);
+//   CREATE POLICY "Therapist read feedback for own sessions" ON therapy_session_feedback FOR SELECT USING (session_id IN (SELECT id FROM therapy_sessions WHERE therapist_id IN (SELECT id FROM therapy_therapists WHERE profile_id = auth.uid())));
+model TherapySessionFeedback {
+  id           String   @id @default(uuid()) @db.Uuid
+  sessionId    String   @map("session_id") @db.Uuid
+  rating       Int      // 1-5
+  feedbackText String   @map("feedback_text")
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  session TherapySession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@map("therapy_session_feedback")
+}
+
+// RLS: Patient reads/writes own credits only.
+// SQL: ALTER TABLE therapy_credits ENABLE ROW LEVEL SECURITY;
+//   CREATE POLICY "Patient read own credits" ON therapy_credits FOR SELECT USING (patient_id IN (SELECT id FROM therapy_patients WHERE profile_id = auth.uid()));
+//   CREATE POLICY "Patient manage own credits" ON therapy_credits FOR ALL USING (patient_id IN (SELECT id FROM therapy_patients WHERE profile_id = auth.uid()));
+model TherapyCredit {
+  id        String   @id @default(uuid()) @db.Uuid
+  patientId String   @unique @map("patient_id") @db.Uuid
+  balance   Int      @default(0)
+  tier      String   // bronze, silver, gold, platinum
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  patient TherapyPatient @relation(fields: [patientId], references: [id], onDelete: Cascade)
+
+  @@map("therapy_credits")
+}
+
+// RLS: Patient reads own transactions; system/therapist may write.
+// SQL: ALTER TABLE therapy_credit_transactions ENABLE ROW LEVEL SECURITY;
+//   CREATE POLICY "Patient read own transactions" ON therapy_credit_transactions FOR SELECT USING (patient_id IN (SELECT id FROM therapy_patients WHERE profile_id = auth.uid()));
+//   CREATE POLICY "Service role or therapist write" ON therapy_credit_transactions FOR INSERT WITH CHECK (true); -- restrict in app or use service role
+model TherapyCreditTransaction {
+  id        String   @id @default(uuid()) @db.Uuid
+  patientId String   @map("patient_id") @db.Uuid
+  amount    Int      // positive = purchase, negative = use
+  type      String   // purchase, session, refund
+  reference String?
+  createdAt DateTime @default(now()) @map("created_at")
+
+  patient TherapyPatient @relation(fields: [patientId], references: [id], onDelete: Cascade)
+
+  @@map("therapy_credit_transactions")
+}
